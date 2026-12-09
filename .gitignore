@@ -1,0 +1,9 @@
+# Never publish your money data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+data/
+*.csv
+.DS_Store

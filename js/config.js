@@ -1,0 +1,11 @@
+/* =====================================================================
+   CONFIG — fill these two in (both are safe to keep in public code).
+   Access is controlled by Google: only accounts the sheet is shared
+   with can read it, and only Editors can save changes.
+   ===================================================================== */
+window.LEDGER_CONFIG = {
+  // Google Cloud → APIs & Services → Credentials → OAuth client ID (Web application)
+  CLIENT_ID: 'YOUR_CLIENT_ID.apps.googleusercontent.com',
+  // From the sheet's address: https://docs.google.com/spreadsheets/d/THIS_PART/edit
+  SHEET_ID: 'YOUR_SHEET_ID',
+};
