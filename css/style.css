@@ -496,3 +496,6 @@ body.bare-mode #bare { display: grid; place-items: center; min-height: 100vh; pa
 @keyframes spin { to { transform: rotate(360deg); } }
 body.ro .needs-edit { display: none !important; }
 .ro-note { border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--border)); }
+
+.cat-checks { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:6px 12px; max-height:240px; overflow:auto; padding:8px 10px; border:1px solid var(--border, #d9dde3); border-radius:8px; }
+.cat-checks .check { display:flex; align-items:center; gap:6px; font-weight:400; cursor:pointer; }

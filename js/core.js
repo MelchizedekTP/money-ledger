@@ -483,8 +483,10 @@
     const pAccts = f.person_id ? accountsOf(D, f.person_id) : null;
     let catSet = null;
     if (f.category_id && f.category_id !== 'none') {
-      const cid = Number(f.category_id);
-      catSet = new Set([cid, ...(D.X.childCats.get(cid) || [])]);
+      catSet = new Set();
+      String(f.category_id).split(',').map(Number).filter(Boolean).forEach(cid => {
+        catSet.add(cid); (D.X.childCats.get(cid) || new Set()).forEach(x => catSet.add(x));
+      });
     }
     const q = f.q ? lower(String(f.q).trim()) : '';
     const type = TXN_TYPES.includes(f.type) ? f.type : null;
@@ -547,12 +549,19 @@
   }
 
   // ------------------------------------------------------------------ budgets
+  /* A budget covers one or more categories: category_id is the first, category_ids the full comma list. */
+  function budgetCatIds(b) {
+    const ids = String(b.category_ids || '').split(',').map(Number).filter(Boolean);
+    return ids.length ? ids : [Number(b.category_id)];
+  }
   function budgetsForMonth(D, month, personId) {
     const [start, end] = monthBounds(month);
     const pid = personId ? Number(personId) : null;
     return D.budgets.filter(b => b.month === month && (b.person_id || null) === pid).map(b => {
-      const c = D.X.categories.get(b.category_id) || { name: '?', color: '#94a3b8' };
-      const cats = new Set([b.category_id, ...(D.X.childCats.get(b.category_id) || [])]);
+      const ids = budgetCatIds(b).filter(id => D.X.categories.has(id));
+      const c = D.X.categories.get(ids[0]) || { name: '?', color: '#94a3b8' };
+      const cats = new Set();
+      ids.forEach(id => { cats.add(id); (D.X.childCats.get(id) || new Set()).forEach(x => cats.add(x)); });
       const accts = b.person_id ? accountsOf(D, b.person_id) : null;
       let spent = 0;
       D.transactions.forEach(t => {
@@ -561,21 +570,25 @@
       });
       const pct = b.amount_limit ? pyRound(spent * 100 / b.amount_limit) : 0;
       return Object.assign({}, b, {
-        category_name: c.name, category_color: c.color, spent, remaining: b.amount_limit - spent, pct,
+        cat_ids: ids, category_name: ids.map(id => D.X.categories.get(id).name).join(' + ') || c.name, category_color: c.color, spent, remaining: b.amount_limit - spent, pct,
         status: pct > 100 ? 'over' : pct >= 80 ? 'warn' : 'ok',
       });
-    }).filter(b => D.X.categories.has(b.category_id)).sort((a, b) => byNoCase(a.category_name, b.category_name));
+    }).filter(b => b.cat_ids.length).sort((a, b) => byNoCase(a.category_name, b.category_name));
   }
 
-  function cleanBudget(D, categoryId, month, amount, personId) {
+  function cleanBudget(D, categoryIds, month, amount, personId) {
     if (!validMonth(month)) throw VE('Invalid month.');
-    const cat = getCategory(D, categoryId);
-    if (!cat || cat.type !== 'expense') throw VE('Choose an expense category.');
+    const ids = [...new Set([].concat(categoryIds || []).map(Number).filter(Boolean))].sort((a, b) => a - b);
+    if (!ids.length) throw VE('Choose at least one expense category.');
+    ids.forEach(id => { const cat = getCategory(D, id); if (!cat || cat.type !== 'expense') throw VE('Choose expense categories only.'); });
     if (personId && !getPerson(D, personId)) throw VE('Person not found.');
-    return { category_id: cat.id, month, person_id: personId ? Number(personId) : null, amount_limit: toPaise(amount) };
+    return { category_id: ids[0], category_ids: ids.length > 1 ? ids.join(',') : '', month, person_id: personId ? Number(personId) : null, amount_limit: toPaise(amount) };
   }
-  const findBudget = (D, categoryId, month, personId) =>
-    D.budgets.find(b => b.category_id === Number(categoryId) && b.month === month && (b.person_id || null) === (personId ? Number(personId) : null));
+  const budgetKey = b => budgetCatIds(b).slice().sort((x, y) => x - y).join(',');
+  const findBudget = (D, categoryIds, month, personId) => {
+    const key = [].concat(categoryIds).map(Number).filter(Boolean).sort((x, y) => x - y).join(',');
+    return D.budgets.find(b => b.month === month && (b.person_id || null) === (personId ? Number(personId) : null) && budgetKey(b) === key);
+  };
 
   // ------------------------------------------------------------------ reports
   function scopeMatch(D, accountId, personId) {
@@ -964,7 +977,7 @@
     getAccount, listAccounts, accountsByPerson, cleanAccount, checkDeleteAccount, accountLedger, netWorth,
     listCategories, getCategory, cleanCategory,
     cleanTransaction, enrichTxn, listTransactions, summarize, recentDescriptions, describeTransaction,
-    budgetsForMonth, cleanBudget, findBudget,
+    budgetsForMonth, cleanBudget, findBudget, budgetCatIds,
     categoryBreakdown, monthlyTrend, accountBreakdown, personBreakdown, dashboardData,
     denominationLabel, balanceAsOf, cashCount, latestCashCount, listCashCounts, parseCountForm, planCashCount,
     sniffDelimiter, parseCsv, exportCsv, planCsvImport,

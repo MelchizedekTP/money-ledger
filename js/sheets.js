@@ -14,11 +14,13 @@
     categories: ['id', 'name', 'type', 'parent_id', 'color'],
     transactions: ['id', 'date', 'time', 'amount', 'type', 'account_id', 'to_account_id', 'category_id', 'description',
       'payment_method', 'tags', 'created_by', 'created_at', 'updated_at'],
-    budgets: ['id', 'category_id', 'person_id', 'month', 'amount_limit'],
+    budgets: ['id', 'category_id', 'person_id', 'month', 'amount_limit', 'category_ids'],
     cash_counts: ['id', 'account_id', 'counted_on', 'total', 'book_balance', 'note', 'adjustment_txn_id', 'created_at'],
     cash_count_items: ['count_id', 'kind', 'denomination', 'quantity'],
   };
   const TABLES = Object.keys(SCHEMA);
+  // columns older sheets may lack; budgets.category_ids is added to the sheet on the next save
+  const OPTIONAL_COLS = { accounts: ['created_by'], budgets: ['category_ids'] };
   const INT = new Set(['id', 'person_id', 'parent_id', 'account_id', 'to_account_id', 'category_id', 'adjustment_txn_id',
     'count_id', 'quantity']);
   const MONEY = new Set(['opening_balance', 'amount', 'amount_limit', 'total', 'book_balance', 'denomination']);
@@ -35,13 +37,13 @@
 
   function loadToken() {
     try {
-      const s = JSON.parse(sessionStorage.getItem('ml_tok') || 'null');
+      const s = JSON.parse(localStorage.getItem('ml_tok') || 'null');
       if (s && s.exp > Date.now() + 60000) { token = s.t; tokenExp = s.exp; auth.email = s.email || ''; }
     } catch (e) { /* storage unavailable */ }
     return !!token;
   }
   function saveToken() {
-    try { sessionStorage.setItem('ml_tok', JSON.stringify({ t: token, exp: tokenExp, email: auth.email })); } catch (e) { /* ignore */ }
+    try { localStorage.setItem('ml_tok', JSON.stringify({ t: token, exp: tokenExp, email: auth.email })); } catch (e) { /* ignore */ }
   }
   function signIn(prompt) {
     const st = Math.random().toString(36).slice(2) + Date.now().toString(36);
@@ -78,7 +80,7 @@
       try { fetch('https://oauth2.googleapis.com/revoke?token=' + encodeURIComponent(token), { method: 'POST', mode: 'no-cors', keepalive: true }); } catch (e) { /* ignore */ }
     }
     token = null; tokenExp = 0; auth.email = '';
-    try { sessionStorage.removeItem('ml_tok'); } catch (e) { /* ignore */ }
+    try { localStorage.removeItem('ml_tok'); } catch (e) { /* ignore */ }
   }
   async function fetchEmail() {
     try {
@@ -189,7 +191,7 @@
       const values = r.valueRanges[i].values || [];
       const header = (values[0] || []).map(h => String(h).trim().toLowerCase());
       const missingCols = SCHEMA[t].filter(c => !header.includes(c));
-      if (missingCols.length && !(t === 'accounts' && missingCols.every(c => c === 'created_by')))
+      if (missingCols.length && !missingCols.every(c => OPTIONAL_COLS[t] && OPTIONAL_COLS[t].includes(c)))
         throw Object.assign(new Error(`The "${t}" tab is missing column(s): ${missingCols.join(', ')}. Row 1 of each tab must hold the column names.`), { conflict: true });
       meta.tabs[t] = tabs[t];
       meta.headers[t] = header;
@@ -294,6 +296,15 @@
     const result = build(ctx);
 
     const requests = [];
+    const addedCols = [];
+    if (tables.includes('budgets') && !meta.headers.budgets.includes('category_ids')) {
+      const col = meta.headers.budgets.length, sid = meta.tabs.budgets.sheetId;
+      if ((meta.tabs.budgets.gridProperties || {}).columnCount <= col)
+        requests.push({ appendDimension: { sheetId: sid, dimension: 'COLUMNS', length: 1 } });
+      requests.push({ updateCells: { start: { sheetId: sid, rowIndex: 0, columnIndex: col },
+        rows: [{ values: [{ userEnteredValue: { stringValue: 'category_ids' }, userEnteredFormat: { textFormat: { bold: true } } }] }], fields: 'userEnteredValue,userEnteredFormat.textFormat' } });
+      meta.headers.budgets.push('category_ids'); addedCols.push('budgets');
+    }
     updates.forEach(([t, , row, obj]) => {
       const header = meta.headers[t];
       // write each contiguous run of known columns, so extra columns you add in the sheet are kept
@@ -318,7 +329,8 @@
       requests.push({ appendCells: { sheetId: meta.tabs[t].sheetId, fields: 'userEnteredValue',
         rows: objs.map(o => ({ values: meta.headers[t].map(h => SCHEMA[t].includes(h) ? toCell(h, o[h]) : {}) })) } });
     });
-    if (requests.length) await api(':batchUpdate', { method: 'POST', body: { requests } });
+    try { if (requests.length) await api(':batchUpdate', { method: 'POST', body: { requests } }); }
+    catch (e) { if (addedCols.length) meta.headers.budgets.pop(); throw e; }
 
     // apply locally
     updates.forEach(([t, id, , obj]) => { const i = D[t].findIndex(r => r.id === id); if (i >= 0) D[t][i] = obj; });

@@ -717,7 +717,7 @@ ${acct.notes ? `<div class="card" style="margin-top:16px"><h3>Notes</h3><p class
     const totalLimit = rows.reduce((s, b) => s + b.amount_limit, 0), totalSpent = rows.reduce((s, b) => s + b.spent, 0);
     const [start, end] = L.monthBounds(month);
     const monthExpense = L.summarize(Dd, { start, end, person_id: pid }).expense;
-    const budgeted = new Set(rows.map(b => b.category_id));
+    const budgeted = new Set(rows.flatMap(b => b.cat_ids));
     const prev = L.shiftMonth(month, -1);
     return `
 <div class="page-head">
@@ -736,13 +736,13 @@ ${acct.notes ? `<div class="card" style="margin-top:16px"><h3>Notes</h3><p class
 <div class="grid grid-main" style="margin-top:16px">
   <div class="card">${rows.length ? rows.map(b => `<div class="budget-row"><div class="top">
     <span class="nm"><span class="dot" style="background:${esc(b.category_color)}"></span>
-      <a href="#/transactions?category_id=${b.category_id}&period=custom&start=${start}&end=${end}" style="color:inherit">${esc(b.category_name)}</a>
+      <a href="#/transactions?category_id=${b.cat_ids.join(',')}&period=custom&start=${start}&end=${end}" style="color:inherit">${esc(b.category_name)}</a>
       ${b.status === 'over' ? `<span class="status-tag over">⚠ Over by ${inr0(-b.remaining)}</span>` : b.status === 'warn' ? '<span class="status-tag warn">● Nearly used</span>' : ''}</span>
     <span class="small num"><b>${inr(b.spent)}</b> <span class="faint">of ${inr(b.amount_limit)}</span></span></div>
     <div class="progress ${b.status}"><span style="width:${Math.min(b.pct, 100)}%"></span></div>
     <div style="display:flex; justify-content:space-between; margin-top:6px" class="small">
       <span class="muted">${b.pct}% used${b.remaining > 0 ? ' · ' + inr(b.remaining) + ' left' : ''}</span>
-      <span class="needs-edit"><a href="#" data-act="editBudget" data-cat="${b.category_id}" data-amt="${L.paiseToInput(b.amount_limit)}">Change</a>
+      <span class="needs-edit"><a href="#" data-act="editBudget" data-cat="${b.cat_ids.join(',')}" data-amt="${L.paiseToInput(b.amount_limit)}">Change</a>
         <button type="button" class="link-btn danger" style="margin-left:10px" data-act="deleteBudget" data-id="${b.id}" data-confirm="Remove this budget?">Remove</button></span>
     </div></div>`).join('')
     : `<div class="empty"><div class="big">No budgets for ${L.monthLabel(month)}</div><div>Set a limit for a category using the form, or copy last month's budgets.</div></div>`}</div>
@@ -750,9 +750,9 @@ ${acct.notes ? `<div class="card" style="margin-top:16px"><h3>Notes</h3><p class
     <form class="card" data-submit="setBudget" data-month="${month}">
       <h2 style="margin-bottom:14px">Set a budget</h2>
       <div class="stack">
-        <div class="field"><label for="bcat">Category</label><select id="bcat" name="category_id" required><option value="">Choose…</option>
-          ${L.listCategories(Dd, 'expense').filter(c => !c.parent_id).map(c => `<option value="${c.id}">${esc(c.name)}${budgeted.has(c.id) ? ' ✓' : ''}</option>`).join('')}</select>
-          <div class="hint">Sub-category spending counts towards its parent's budget.</div></div>
+        <div class="field"><label>Categories</label>
+          <div class="cat-checks" id="bcat">${L.listCategories(Dd, 'expense').filter(c => !c.parent_id).map(c => `<label class="check"><input type="checkbox" name="category_id" value="${c.id}"> ${esc(c.name)}${budgeted.has(c.id) ? ' ✓' : ''}</label>`).join('')}</div>
+          <div class="hint">Tick one or more — their spending is added together against a single limit. Sub-categories count towards their parent.</div></div>
         <div class="field"><label for="bamt">Monthly limit</label><div class="amount-input"><span>₹</span><input type="text" inputmode="decimal" id="bamt" name="amount" required placeholder="0"></div></div>
         <button class="btn btn-primary btn-block" type="submit">Save budget</button>
       </div>
@@ -981,6 +981,11 @@ ${detailed.length && detailed.length !== expenseCats.length ? `<div class="card 
     for (const r of ROUTES) { const m = path.match(r[0]); if (m) { route = r; id = m[1] ? Number(m[1]) : null; break; } }
     if (window.destroyCharts) window.destroyCharts();
     chartLater.length = 0;
+    // remember where each page was scrolled, so coming back from an edit form lands on the same row
+    const key = location.hash || '#/', cameFromForm = /^\/transactions\/(new|\d+)$/.test(lastPath || '');
+    if (lastKey && lastKey !== key) scrollMem.set(lastKey, window.scrollY);
+    const restoreY = lastKey !== key && cameFromForm && /^\/transactions$/.test(path) ? scrollMem.get(key) : undefined;
+    lastKey = key; lastPath = path;
     const main = $('#main');
     let html;
     try { html = route ? pages[route[1]]({ params, id }) : notFound(); }
@@ -1000,7 +1005,10 @@ ${detailed.length && detailed.length !== expenseCats.length ? `<div class="card 
     });
     const af = main.querySelector('[autofocus]');
     if (af && window.innerWidth > 760) af.focus();
+    if (restoreY != null) window.scrollTo(0, restoreY);
   }
+  let lastKey = '', lastPath = '';
+  const scrollMem = new Map();
 
   /* ============================================================ ACTIONS (writes) */
   async function run(fn, okMsg, busyText) {
@@ -1083,8 +1091,9 @@ ${detailed.length && detailed.length !== expenseCats.length ? `<div class="card 
     },
     async setBudget(form) {
       const f = formObj(form), month = form.dataset.month, pid = viewPersonId();
-      const clean = L.cleanBudget(D(), f.category_id, month, f.amount, pid);
-      const existing = L.findBudget(D(), clean.category_id, month, pid);
+      const ids = new FormData(form).getAll('category_id');
+      const clean = L.cleanBudget(D(), ids, month, f.amount, pid);
+      const existing = L.findBudget(D(), ids, month, pid);
       const r = await run(() => S.commit(T('budgets'), ctx => existing ? ctx.update('budgets', existing.id, { amount_limit: clean.amount_limit }) : ctx.insert('budgets', clean)), 'Budget saved.');
       if (r.ok) render();
     },
@@ -1181,7 +1190,11 @@ ${detailed.length && detailed.length !== expenseCats.length ? `<div class="card 
       const r = await run(() => S.commit(T('categories', 'transactions', 'budgets'), ctx => {
         ctx.D.transactions.filter(t => t.category_id === id).forEach(t => ctx.update('transactions', t.id, { category_id: null }));
         ctx.D.categories.filter(c => c.parent_id === id).forEach(c => ctx.update('categories', c.id, { parent_id: null }));
-        ctx.D.budgets.filter(b => b.category_id === id).forEach(b => ctx.remove('budgets', b));
+        ctx.D.budgets.filter(b => L.budgetCatIds(b).includes(id)).forEach(b => {
+          const rest = L.budgetCatIds(b).filter(x => x !== id);
+          if (!rest.length) ctx.remove('budgets', b);
+          else ctx.update('budgets', b.id, { category_id: rest[0], category_ids: rest.length > 1 ? rest.join(',') : '' });
+        });
         ctx.remove('categories', { id });
       }), 'Category deleted. Its transactions are now uncategorised.');
       if (r.ok) render();
@@ -1193,14 +1206,16 @@ ${detailed.length && detailed.length !== expenseCats.length ? `<div class="card 
     },
     async copyBudgets(btn) {
       const month = btn.dataset.month, from = L.shiftMonth(month, -1), pid = viewPersonId();
-      const todo = D().budgets.filter(b => b.month === from && (b.person_id || null) === pid && !L.findBudget(D(), b.category_id, month, pid));
+      const todo = D().budgets.filter(b => b.month === from && (b.person_id || null) === pid && !L.findBudget(D(), L.budgetCatIds(b), month, pid));
       if (!todo.length) { showNow('Nothing new to copy from last month.', 'info'); return; }
-      const r = await run(() => S.commit(T('budgets'), ctx => todo.forEach(b => ctx.insert('budgets', { category_id: b.category_id, person_id: pid, month, amount_limit: b.amount_limit }))),
+      const r = await run(() => S.commit(T('budgets'), ctx => todo.forEach(b => ctx.insert('budgets', { category_id: b.category_id, category_ids: b.category_ids || '', person_id: pid, month, amount_limit: b.amount_limit }))),
         `Copied ${todo.length} budget(s) from last month.`);
       if (r.ok) render();
     },
     editBudget(btn) {
-      $('#bcat').value = btn.dataset.cat; $('#bamt').value = btn.dataset.amt; $('#bamt').focus();
+      const ids = btn.dataset.cat.split(',');
+      document.querySelectorAll('#bcat input').forEach(i => { i.checked = ids.includes(i.value); });
+      $('#bamt').value = btn.dataset.amt; $('#bamt').focus();
     },
   };
 
@@ -1261,7 +1276,22 @@ ${detailed.length && detailed.length !== expenseCats.length ? `<div class="card 
       else if (force) showNow(S.friendly(e), 'error');
     } finally { busy(false); }
   }
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refresh(false); });
+  // On the transaction form, pick up categories added in the "Manage categories" tab without losing what was typed.
+  async function refreshCategoryOptions() {
+    const selEl = $('#category_id');
+    if (currentPage !== 'txnForm' || !selEl || !S.hasToken()) return;
+    try {
+      await S.load();
+      const cur = selEl.value, type = (document.querySelector('input[name=type]:checked') || {}).value;
+      selEl.innerHTML = '<option value="">Uncategorised</option>' + L.listCategories(D()).map(c =>
+        `<option value="${c.id}" data-type="${c.type}" ${sel(cur, c.id)}>${esc(c.full_name)}</option>`).join('');
+      [...selEl.options].forEach(o => { if (o.dataset.type && type) o.hidden = o.disabled = o.dataset.type !== type; });
+    } catch (e) { /* keep the form as is */ }
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    if (currentPage === 'txnForm') refreshCategoryOptions(); else refresh(false);
+  });
 
   /* ============================================================ boot screens */
   function bare(html) {
