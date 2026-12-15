@@ -58,20 +58,22 @@ In Google Sheets, click **Share** and add each family member as **Editor** (can 
 - Accounts that were "waiting for approval" in the old app become normal accounts.
 
 ## The sheet
-One tab per table. Row 1 holds the column names, and each row below it is one record:
+One tab per table, except transactions, which get **one tab per month** (named like `2026-12`, created automatically when you add the first transaction of a month). Row 1 holds the column names, and each row below it is one record:
 
 | Tab | Holds |
 |---|---|
 | `people` | id, name, relation, colour |
 | `accounts` | id, person_id, name, type, opening_balance, institution, last4, colour, notes, include_in_total, is_archived, … |
 | `categories` | id, name, type (expense/income), parent_id, colour |
-| `transactions` | id, date, time, amount, type, account_id, to_account_id, category_id, description, payment_method, tags, created_by (Google email), … |
+| `2026-12`, `2026-11`, … | the transactions of that month: id, date, time, amount, type, account_id, to_account_id, category_id, description, payment_method, tags, created_by (Google email), … |
 | `budgets` | id, category_id, person_id (blank = shared), month, amount_limit |
 | `cash_counts`, `cash_count_items` | each count, and the notes and coins in it |
 
 - Amounts are in **rupees** (e.g. `1234.5`). Dates are text like `2026-12-09`, so the sheet's locale can't change them.
 - You can fix things directly in the sheet. Keep row 1 and the `id` column as they are, and click **Refresh** in the site afterwards. You can also add your own columns to the right; the site leaves them alone.
 - Each save is a single all-or-nothing update. Before saving, the site checks the sheet for rows other people added or deleted, so two people can use it at the same time without overwriting each other. It also picks up their changes when you come back to the tab, or when you click **Refresh**.
+
+- **Upgrading from the single `transactions` tab:** the first time the new version opens your sheet, it moves every transaction into its month tab in one all-or-nothing step and renames the old tab to `transactions (old <date>)` as a backup. Delete it once you've checked. Editing a transaction's date into another month moves its row to that month's tab. Don't rename month tabs.
 
 ## Notes
 - In **Testing** mode Google asks people to sign in again about every 7 days. Publishing the consent screen avoids that.

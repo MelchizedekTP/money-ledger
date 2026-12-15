@@ -1,5 +1,5 @@
 /* Google sign-in (full-page OAuth redirect) and the Google Sheets "database".
-   The spreadsheet holds one tab per table. Row 1 is the header; every row below is a record.
+   The spreadsheet holds one tab per table (transactions: one tab per month, e.g. "2026-12"). Row 1 is the header; every row below is a record.
    Money is stored in rupees (e.g. 1234.5) so the sheet is readable; the app works in paise. */
 (function (root) {
   'use strict';
@@ -169,7 +169,23 @@
     return String(v);
   }
 
-  /* ---------------------------------------------------------------- loading */
+  /* ---------------------------------------------------------------- loading
+     Fixed tabs: people, accounts, categories, budgets, cash_counts, cash_count_items.
+     Transactions live in one tab PER MONTH, named like "2026-12". (An old single "transactions"
+     tab is still read, and is moved into month tabs by migrateLegacy().) */
+  const MONTH_TAB = /^\d{4}-(0[1-9]|1[0-2])$/;
+  const LEGACY_TAB = 'transactions';
+  const FIXED = TABLES.filter(t => t !== 'transactions');
+  const monthOf = o => String(o.date || '').slice(0, 7);
+  const tabMonth = p => (MONTH_TAB.test(p.title.trim()) ? p.title.trim() : null);
+  const headerOf = row => (row || []).map(h => String(h).trim().toLowerCase());
+  function txnTabsOf(tabs) {
+    return Object.values(tabs).filter(p => p.title.trim().toLowerCase() === LEGACY_TAB || tabMonth(p))
+      .sort((a, b) => (a.title < b.title ? -1 : a.title > b.title ? 1 : 0));
+  }
+  const tabSig = list => list.map(p => p.sheetId + ':' + p.title).join('|');
+  const newSheetId = used => { let id; do { id = 1000 + Math.floor(Math.random() * 2e9); } while (used.has(id)); return id; };
+
   async function loadMeta() {
     const m = await api('?fields=properties.title,sheets.properties(sheetId,title,index,gridProperties)');
     const tabs = {};
@@ -178,89 +194,148 @@
     return tabs;
   }
 
-  /* Reads every tab in one request. Returns {needsSetup, missing} when tabs are missing. */
+  /* batchGet in chunks, so a ledger with many month tabs never makes the URL too long */
+  async function getRanges(ranges, params) {
+    const out = [];
+    for (let i = 0; i < ranges.length; i += 40) {
+      const qs = ranges.slice(i, i + 40).map(r => 'ranges=' + encodeURIComponent(r)).join('&');
+      const r = await api('/values:batchGet?' + qs + '&' + params);
+      out.push(...r.valueRanges);
+    }
+    return out;
+  }
+
+  function checkHeader(label, t, header) {
+    const missingCols = SCHEMA[t].filter(c => !header.includes(c));
+    if (missingCols.length && !missingCols.every(c => OPTIONAL_COLS[t] && OPTIONAL_COLS[t].includes(c)))
+      throw Object.assign(new Error(`The "${label}" tab is missing column(s): ${missingCols.join(', ')}. Row 1 of each tab must hold the column names.`), { conflict: true });
+  }
+  function parseRows(t, header, values) {
+    const idx = {};
+    SCHEMA[t].forEach(c => { idx[c] = header.indexOf(c); });
+    const keyCol = t === 'cash_count_items' ? 'count_id' : 'id';
+    const out = [];
+    for (let k = 1; k < values.length; k++) {
+      const row = values[k];
+      const key = row[idx[keyCol]];
+      if (key === '' || key == null) continue;
+      const o = {};
+      SCHEMA[t].forEach(c => { o[c] = fromCell(c, idx[c] >= 0 ? row[idx[c]] : ''); });
+      out.push(o);
+    }
+    return out;
+  }
+
+  /* Reads every tab. Returns {needsSetup, missing} when the fixed tabs are missing. */
   async function load() {
     const tabs = await loadMeta();
-    const missing = TABLES.filter(t => !tabs[t]);
-    if (missing.length) return { needsSetup: true, missing, empty: missing.length === TABLES.length };
-    const ranges = TABLES.map(t => q(tabs[t].title));
-    const qs = ranges.map(r => 'ranges=' + encodeURIComponent(r)).join('&');
-    const r = await api('/values:batchGet?' + qs + '&valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER');
-    const D = {}, meta = { tabs: {}, headers: {} };
-    TABLES.forEach((t, i) => {
-      const values = r.valueRanges[i].values || [];
-      const header = (values[0] || []).map(h => String(h).trim().toLowerCase());
-      const missingCols = SCHEMA[t].filter(c => !header.includes(c));
-      if (missingCols.length && !missingCols.every(c => OPTIONAL_COLS[t] && OPTIONAL_COLS[t].includes(c)))
-        throw Object.assign(new Error(`The "${t}" tab is missing column(s): ${missingCols.join(', ')}. Row 1 of each tab must hold the column names.`), { conflict: true });
-      meta.tabs[t] = tabs[t];
-      meta.headers[t] = header;
-      const idx = {};
-      SCHEMA[t].forEach(c => { idx[c] = header.indexOf(c); });
-      const keyCol = t === 'cash_count_items' ? 'count_id' : 'id';
-      D[t] = [];
-      for (let k = 1; k < values.length; k++) {
-        const row = values[k];
-        const key = row[idx[keyCol]];
-        if (key === '' || key == null) continue;
-        const o = {};
-        SCHEMA[t].forEach(c => { o[c] = fromCell(c, idx[c] >= 0 ? row[idx[c]] : ''); });
+    const missing = FIXED.filter(t => !tabs[t]);
+    if (missing.length) return { needsSetup: true, missing, empty: missing.length === FIXED.length };
+    const sources = FIXED.map(t => ({ t, props: tabs[t] })).concat(txnTabsOf(tabs).map(p => ({ t: 'transactions', props: p })));
+    const vr = await getRanges(sources.map(s => q(s.props.title)), 'valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER');
+    const D = {}, meta = { tabs: {}, headers: {}, txn: [] };
+    TABLES.forEach(t => { D[t] = []; });
+    const seen = new Set();
+    sources.forEach((s, i) => {
+      const t = s.t, header = headerOf((vr[i].values || [])[0]);
+      checkHeader(s.props.title, t, header);
+      if (t === 'transactions') meta.txn.push({ props: s.props, header, month: tabMonth(s.props) });
+      else { meta.tabs[t] = s.props; meta.headers[t] = header; }
+      parseRows(t, header, vr[i].values || []).forEach(o => {
+        if (t === 'transactions') { if (seen.has(o.id)) return; seen.add(o.id); }
         D[t].push(o);
-      }
+      });
     });
     store.D = L.buildIndex(D);
     store.meta = meta;
     store.loadedAt = Date.now();
     return { ok: true };
   }
+  const legacyTxns = () => !!store.meta && store.meta.txn.some(i => !i.month);
+
+  const rowCells = (t, header, o) => header.map(h => (SCHEMA[t].includes(h) ? toCell(h, o[h]) : {}));
+  function headerRowCells(header) {
+    return header.map(h => ({ userEnteredValue: { stringValue: h }, userEnteredFormat: { textFormat: { bold: true } } }));
+  }
+  /* requests that create a month tab (header, bold, 1,234.50 money columns) */
+  function newMonthTab(month, used, rowCount) {
+    const sid = newSheetId(used); used.add(sid);
+    const header = SCHEMA.transactions.slice();
+    const info = { props: { sheetId: sid, title: month }, header, month };
+    const reqs = [
+      { addSheet: { properties: { sheetId: sid, title: month, gridProperties: {
+        frozenRowCount: 1, rowCount: Math.max(rowCount + 200, 1000), columnCount: Math.max(header.length, 10) } } } },
+      { appendCells: { sheetId: sid, fields: 'userEnteredValue,userEnteredFormat.textFormat', rows: [{ values: headerRowCells(header) }] } },
+    ];
+    header.forEach((c, i) => {
+      if (MONEY.has(c)) reqs.push({ repeatCell: { range: { sheetId: sid, startRowIndex: 1, startColumnIndex: i, endColumnIndex: i + 1 },
+        cell: { userEnteredFormat: { numberFormat: { type: 'NUMBER', pattern: '#,##0.00' } } }, fields: 'userEnteredFormat.numberFormat' } });
+    });
+    return { info, reqs };
+  }
+  function appendRowsReqs(t, sid, header, objs) {
+    const out = [];
+    for (let i = 0; i < objs.length; i += 1000)
+      out.push({ appendCells: { sheetId: sid, fields: 'userEnteredValue', rows: objs.slice(i, i + 1000).map(o => ({ values: rowCells(t, header, o) })) } });
+    return out;
+  }
+  const sameName = e => e.status === 400 && /already exists/i.test(e.message || '');
+  const tabClash = e => Object.assign(new Error('Someone else just created a tab with the same name. Tap Refresh, then try again.'), { conflict: true });
 
   /* ---------------------------------------------------------------- writing
      commit(tables, build): reads the current id/key columns of `tables` straight from the sheet
      (so rows other people added or removed since we loaded are respected), lets `build(ctx)` queue
-     inserts/updates/deletes, then sends everything as ONE atomic batchUpdate. */
+     inserts/updates/deletes, then sends everything as ONE atomic batchUpdate. Transactions are
+     written to the tab of their month (created if needed); editing a date into another month
+     moves the row to that month's tab. */
   async function commit(tables, build) {
     if (store.readOnly) throw Object.assign(new Error('You have view-only access to the ledger sheet.'), { conflict: true });
+    if (tables.includes('transactions')) {
+      // new month tabs created by someone else since we loaded? pick them up first
+      if (tabSig(txnTabsOf(await loadMeta())) !== tabSig(store.meta.txn.map(i => i.props))) await load();
+    }
     const D = store.D, meta = store.meta;
-    const ranges = [];
+    const sources = [];
     tables.forEach(t => {
-      const h = meta.headers[t];
-      ranges.push(q(meta.tabs[t].title) + '!1:1');
-      (t === 'cash_count_items' ? ['count_id', 'kind', 'denomination'] : ['id']).forEach(c => {
-        const L1 = colLetter(h.indexOf(c));
-        ranges.push(q(meta.tabs[t].title) + '!' + L1 + '2:' + L1);
+      if (t === 'transactions') meta.txn.forEach(i => sources.push({ t, sid: i.props.sheetId, title: i.props.title, header: i.header, month: i.month }));
+      else sources.push({ t, sid: meta.tabs[t].sheetId, title: meta.tabs[t].title, header: meta.headers[t], month: null });
+    });
+    const ranges = [];
+    sources.forEach(s => {
+      ranges.push(q(s.title) + '!1:1');
+      (s.t === 'cash_count_items' ? ['count_id', 'kind', 'denomination'] : ['id']).forEach(c => {
+        const L1 = colLetter(s.header.indexOf(c));
+        ranges.push(q(s.title) + '!' + L1 + '2:' + L1);
       });
     });
-    const qs = ranges.map(r => 'ranges=' + encodeURIComponent(r)).join('&');
-    const fresh = await api('/values:batchGet?' + qs + '&valueRenderOption=UNFORMATTED_VALUE&majorDimension=COLUMNS');
+    const fresh = await getRanges(ranges, 'valueRenderOption=UNFORMATTED_VALUE&majorDimension=COLUMNS');
     const rowsOf = {}, maxId = {};
+    tables.forEach(t => { rowsOf[t] = new Map(); maxId[t] = 0; });
     let k = 0;
-    tables.forEach(t => {
-      const header = ((fresh.valueRanges[k++].values || []).map(c => c[0])).map(h => String(h).trim().toLowerCase());
-      if (header.join() !== meta.headers[t].join())
-        throw Object.assign(new Error(`The columns of the "${t}" tab were changed in the sheet. Tap Refresh, then try again.`), { conflict: true });
-      const map = new Map();
+    sources.forEach(s => {
+      const t = s.t, map = rowsOf[t];
+      const header = ((fresh[k++].values || []).map(c => c[0])).map(h => String(h).trim().toLowerCase());
+      if (header.join() !== s.header.join())
+        throw Object.assign(new Error(`The columns of the "${s.title}" tab were changed in the sheet. Tap Refresh, then try again.`), { conflict: true });
       if (t === 'cash_count_items') {
-        const cId = (fresh.valueRanges[k++].values || [[]])[0] || [], cKind = (fresh.valueRanges[k++].values || [[]])[0] || [],
-          cDen = (fresh.valueRanges[k++].values || [[]])[0] || [];
+        const cId = (fresh[k++].values || [[]])[0] || [], cKind = (fresh[k++].values || [[]])[0] || [],
+          cDen = (fresh[k++].values || [[]])[0] || [];
         cId.forEach((v, i) => {
           if (v === '' || v == null) return;
           const key = fromCell('count_id', v) + '|' + cKind[i] + '|' + fromCell('denomination', cDen[i]);
-          map.set(key, i + 1); // 0-based sheet row index (row 0 is the header)
+          map.set(key, { sid: s.sid, row: i + 1, month: null }); // 0-based sheet row index (row 0 is the header)
         });
       } else {
-        const ids = (fresh.valueRanges[k++].values || [[]])[0] || [];
-        let mx = 0;
+        const ids = (fresh[k++].values || [[]])[0] || [];
         ids.forEach((v, i) => {
           const id = fromCell('id', v);
           if (id == null) return;
-          if (!map.has(id)) map.set(id, i + 1);
-          if (id > mx) mx = id;
+          if (!map.has(id)) map.set(id, { sid: s.sid, row: i + 1, month: s.month });
+          if (id > maxId[t]) maxId[t] = id;
         });
-        D[t].forEach(r => { if (r.id > mx) mx = r.id; });
-        maxId[t] = mx;
       }
-      rowsOf[t] = map;
     });
+    tables.forEach(t => { if (t !== 'cash_count_items') D[t].forEach(r => { if (r.id > maxId[t]) maxId[t] = r.id; }); });
 
     const inserts = [], updates = [], deletes = [];
     const gone = () => Object.assign(new Error('Someone else changed or deleted this record in the meantime. Tap Refresh and try again.'), { conflict: true });
@@ -276,15 +351,17 @@
       },
       update(t, id, patch) {
         const cur = D.X[t] && D.X[t].get(id);
-        const row = rowsOf[t].get(id);
-        if (!cur || row == null) throw gone();
-        updates.push([t, id, row, Object.assign({}, cur, patch)]);
+        const loc = rowsOf[t].get(id);
+        if (!cur || loc == null) throw gone();
+        const next = Object.assign({}, cur, patch);
+        if (t === 'transactions' && loc.month && monthOf(next) !== loc.month) { deletes.push([t, id, loc]); inserts.push([t, next]); } // date moved to another month
+        else updates.push([t, id, loc, next]);
       },
       remove(t, rec) {
         const key = keyOf(t, rec);
-        const row = rowsOf[t].get(key);
-        if (row == null) return; // already gone from the sheet
-        deletes.push([t, key, row]);
+        const loc = rowsOf[t].get(key);
+        if (loc == null) return; // already gone from the sheet
+        deletes.push([t, key, loc]);
       },
     };
     // Did someone else add or remove rows since we loaded? Then reload everything after saving.
@@ -295,8 +372,7 @@
     });
     const result = build(ctx);
 
-    const requests = [];
-    const addedCols = [];
+    const requests = [], addedCols = [], newInfos = [];
     if (tables.includes('budgets') && !meta.headers.budgets.includes('category_ids')) {
       const col = meta.headers.budgets.length, sid = meta.tabs.budgets.sheetId;
       if ((meta.tabs.budgets.gridProperties || {}).columnCount <= col)
@@ -305,8 +381,26 @@
         rows: [{ values: [{ userEnteredValue: { stringValue: 'category_ids' }, userEnteredFormat: { textFormat: { bold: true } } }] }], fields: 'userEnteredValue,userEnteredFormat.textFormat' } });
       meta.headers.budgets.push('category_ids'); addedCols.push('budgets');
     }
-    updates.forEach(([t, , row, obj]) => {
-      const header = meta.headers[t];
+    const headerBySid = new Map(sources.map(s => [s.sid, s.header]));
+    // group the inserts by destination tab (creating month tabs that do not exist yet)
+    const groups = new Map(), used = new Set(Object.values(meta.tabs).map(p => p.sheetId).concat(meta.txn.map(i => i.props.sheetId)));
+    const createReqs = [];
+    inserts.forEach(([t, obj]) => {
+      let sid, header;
+      if (t === 'transactions') {
+        const m = monthOf(obj);
+        if (!MONTH_TAB.test(m)) throw new L.ValidationError('That transaction needs a valid date.');
+        let info = meta.txn.find(i => i.month === m) || newInfos.find(i => i.month === m);
+        if (!info) { const n = newMonthTab(m, used, 0); info = n.info; newInfos.push(info); createReqs.push(...n.reqs); }
+        sid = info.props.sheetId; header = info.header;
+      } else { sid = meta.tabs[t].sheetId; header = meta.headers[t]; }
+      const key = t + '|' + sid;
+      if (!groups.has(key)) groups.set(key, { t, sid, header, objs: [] });
+      groups.get(key).objs.push(obj);
+    });
+    requests.push(...createReqs);
+    updates.forEach(([t, , loc, obj]) => {
+      const header = headerBySid.get(loc.sid);
       // write each contiguous run of known columns, so extra columns you add in the sheet are kept
       let start = -1;
       for (let c = 0; c <= header.length; c++) {
@@ -314,23 +408,23 @@
         if (known && start < 0) start = c;
         if (!known && start >= 0) {
           requests.push({ updateCells: {
-            start: { sheetId: meta.tabs[t].sheetId, rowIndex: row, columnIndex: start },
+            start: { sheetId: loc.sid, rowIndex: loc.row, columnIndex: start },
             rows: [{ values: header.slice(start, c).map(h => toCell(h, obj[h])) }], fields: 'userEnteredValue' } });
           start = -1;
         }
       }
     });
-    deletes.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0) || b[2] - a[2]).forEach(([t, , row]) => {
-      requests.push({ deleteDimension: { range: { sheetId: meta.tabs[t].sheetId, dimension: 'ROWS', startIndex: row, endIndex: row + 1 } } });
+    deletes.sort((a, b) => (a[2].sid - b[2].sid) || b[2].row - a[2].row).forEach(([, , loc]) => {
+      requests.push({ deleteDimension: { range: { sheetId: loc.sid, dimension: 'ROWS', startIndex: loc.row, endIndex: loc.row + 1 } } });
     });
-    const byTab = new Map();
-    inserts.forEach(([t, obj]) => { if (!byTab.has(t)) byTab.set(t, []); byTab.get(t).push(obj); });
-    byTab.forEach((objs, t) => {
-      requests.push({ appendCells: { sheetId: meta.tabs[t].sheetId, fields: 'userEnteredValue',
-        rows: objs.map(o => ({ values: meta.headers[t].map(h => SCHEMA[t].includes(h) ? toCell(h, o[h]) : {}) })) } });
-    });
+    groups.forEach(g => requests.push(...appendRowsReqs(g.t, g.sid, g.header, g.objs)));
     try { if (requests.length) await api(':batchUpdate', { method: 'POST', body: { requests } }); }
-    catch (e) { if (addedCols.length) meta.headers.budgets.pop(); throw e; }
+    catch (e) {
+      if (addedCols.length) meta.headers.budgets.pop();
+      throw sameName(e) ? tabClash(e) : e;
+    }
+    newInfos.forEach(i => meta.txn.push(i));
+    meta.txn.sort((a, b) => (a.props.title < b.props.title ? -1 : a.props.title > b.props.title ? 1 : 0));
 
     // apply locally
     updates.forEach(([t, id, , obj]) => { const i = D[t].findIndex(r => r.id === id); if (i >= 0) D[t][i] = obj; });
@@ -341,10 +435,54 @@
     return result;
   }
 
+  /* One-time move of an old single "transactions" tab into month tabs, in ONE atomic request.
+     The old tab is kept (renamed) as a backup. Returns how many transactions were moved. */
+  async function migrateLegacy(onProgress) {
+    if (store.readOnly) return 0;
+    const tabs = await loadMeta();
+    const legacy = tabs[LEGACY_TAB];
+    if (!legacy) return 0;
+    const progress = onProgress || (() => {});
+    progress('Reading the old transactions tab…');
+    const [vr] = await getRanges([q(legacy.title)], 'valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER');
+    const values = vr.values || [], header = headerOf(values[0]);
+    checkHeader(legacy.title, 'transactions', header);
+    const rows = parseRows('transactions', header, values);
+    if (!rows.length) return 0;
+    const bad = rows.filter(r => !MONTH_TAB.test(monthOf(r)));
+    if (bad.length) throw Object.assign(new Error(`${bad.length} transaction(s) in the old "transactions" tab have no valid date (first id: ${bad[0].id}), so they were not moved into monthly tabs. Fix the dates in the sheet and refresh.`), { conflict: true });
+    const byMonth = new Map();
+    rows.forEach(r => { const m = monthOf(r); if (!byMonth.has(m)) byMonth.set(m, []); byMonth.get(m).push(r); });
+    const existing = new Map(txnTabsOf(tabs).filter(p => tabMonth(p)).map(p => [p.title.trim(), p]));
+    const used = new Set(Object.values(tabs).map(p => p.sheetId));
+    const reqs = [];
+    progress('Creating monthly tabs…');
+    [...byMonth.keys()].sort().forEach(m => {
+      const objs = byMonth.get(m);
+      if (existing.has(m)) {
+        const info = store.meta.txn.find(i => i.month === m);
+        if (!info) throw Object.assign(new Error('The sheet changed while moving transactions. Tap Refresh and try again.'), { conflict: true });
+        reqs.push(...appendRowsReqs('transactions', info.props.sheetId, info.header, objs));
+      } else {
+        const n = newMonthTab(m, used, objs.length);
+        reqs.push(...n.reqs, ...appendRowsReqs('transactions', n.info.props.sheetId, n.info.header, objs));
+      }
+    });
+    const taken = new Set(Object.keys(tabs));
+    let title = 'transactions (old ' + L.todayIso() + ')';
+    for (let n = 2; taken.has(title.toLowerCase()); n++) title = 'transactions (old ' + L.todayIso() + ' ' + n + ')';
+    reqs.push({ updateSheetProperties: { properties: { sheetId: legacy.sheetId, title }, fields: 'title' } });
+    progress(`Moving ${rows.length} transactions into ${byMonth.size} monthly tab${byMonth.size !== 1 ? 's' : ''}…`);
+    try { await api(':batchUpdate', { method: 'POST', body: { requests: reqs } }); }
+    catch (e) { throw sameName(e) ? tabClash(e) : e; }
+    await load();
+    return rows.length;
+  }
+
   /* ---------------------------------------------------------------- setup + bulk import */
   async function ensureTabs() {
     const tabs = await loadMeta();
-    const missing = TABLES.filter(t => !tabs[t]);
+    const missing = FIXED.filter(t => !tabs[t]);
     if (missing.length) {
       await api(':batchUpdate', { method: 'POST', body: { requests: missing.map(t => ({ addSheet: { properties: {
         title: t, gridProperties: { frozenRowCount: 1, rowCount: 1000, columnCount: Math.max(SCHEMA[t].length, 10) } } } })) } });
@@ -367,22 +505,31 @@
     return after;
   }
 
-  /* Replace the contents of every ledger tab with `data` ({table: [objects]}). */
+  /* Replace the contents of the whole ledger with `data` ({table: [objects]}):
+     the fixed tabs are rewritten and every transactions tab is replaced by one tab per month. */
   async function replaceAll(data, onProgress) {
-    const tabs = await ensureTabs();
     const progress = onProgress || (() => {});
+    const byMonth = new Map();
+    (data.transactions || []).forEach(o => {
+      const m = monthOf(o);
+      if (!MONTH_TAB.test(m)) throw new L.ValidationError('A transaction (id ' + o.id + ') has no valid date.');
+      if (!byMonth.has(m)) byMonth.set(m, []);
+      byMonth.get(m).push(o);
+    });
+    const tabs = await ensureTabs();
     const reqs = [];
-    TABLES.forEach(t => {
+    FIXED.forEach(t => {
       const n = (data[t] || []).length;
       reqs.push({ updateCells: { range: { sheetId: tabs[t].sheetId }, fields: 'userEnteredValue' } });
       reqs.push({ updateSheetProperties: { properties: { sheetId: tabs[t].sheetId, gridProperties: {
         rowCount: Math.max(n + 200, 1000), columnCount: Math.max(SCHEMA[t].length, (tabs[t].gridProperties || {}).columnCount || 0),
         frozenRowCount: 1 } }, fields: 'gridProperties.rowCount,gridProperties.columnCount,gridProperties.frozenRowCount' } });
     });
+    txnTabsOf(tabs).forEach(p => reqs.push({ deleteSheet: { sheetId: p.sheetId } }));
     progress('Clearing the tabs…');
     await api(':batchUpdate', { method: 'POST', body: { requests: reqs } });
     const CHUNK = 4000;
-    for (const t of TABLES) {
+    for (const t of FIXED) {
       const rows = data[t] || [];
       progress(`Writing ${t} (${rows.length})…`);
       await api('/values:batchUpdate', { method: 'POST', body: { valueInputOption: 'RAW',
@@ -391,6 +538,30 @@
         const values = rows.slice(i, i + CHUNK).map(o => SCHEMA[t].map(c => toRaw(c, o[c])));
         await api('/values:batchUpdate', { method: 'POST', body: { valueInputOption: 'RAW',
           data: [{ range: q(tabs[t].title) + '!A' + (i + 2), values }] } });
+      }
+    }
+    const months = [...byMonth.keys()].sort();
+    if (months.length) {
+      progress(`Creating ${months.length} monthly tab${months.length !== 1 ? 's' : ''}…`);
+      const used = new Set(Object.values(tabs).map(p => p.sheetId)), made = [], create = [];
+      months.forEach(m => {
+        const n = newMonthTab(m, used, byMonth.get(m).length);
+        made.push([m, n.info]);
+        create.push(n.reqs[0], ...n.reqs.slice(2)); // the tab and its formats; header and rows go in below
+        create.push({ repeatCell: { range: { sheetId: n.info.props.sheetId, startRowIndex: 0, endRowIndex: 1 },
+          cell: { userEnteredFormat: { textFormat: { bold: true } } }, fields: 'userEnteredFormat.textFormat.bold' } });
+      });
+      await api(':batchUpdate', { method: 'POST', body: { requests: create } });
+      for (const [m, info] of made) {
+        const rows = byMonth.get(m);
+        progress(`Writing ${m} (${rows.length})…`);
+        await api('/values:batchUpdate', { method: 'POST', body: { valueInputOption: 'RAW',
+          data: [{ range: q(m) + '!A1', values: [SCHEMA.transactions] }] } });
+        for (let i = 0; i < rows.length; i += CHUNK) {
+          const values = rows.slice(i, i + CHUNK).map(o => SCHEMA.transactions.map(c => toRaw(c, o[c])));
+          await api('/values:batchUpdate', { method: 'POST', body: { valueInputOption: 'RAW',
+            data: [{ range: q(m) + '!A' + (i + 2), values }] } });
+        }
       }
     }
     progress('Reloading…');
@@ -414,7 +585,7 @@
 
   root.Store = Object.assign(store, {
     SCHEMA, TABLES, auth, loadToken, signIn, readRedirectToken, signOut, fetchEmail, hasToken,
-    friendly, load, commit, ensureTabs, replaceAll, defaultData,
+    friendly, load, commit, ensureTabs, replaceAll, defaultData, migrateLegacy, legacyTxns,
     sheetUrl: () => 'https://docs.google.com/spreadsheets/d/' + CFG.SHEET_ID + '/edit',
   });
 })(window);

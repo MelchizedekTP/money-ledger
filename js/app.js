@@ -896,7 +896,7 @@ ${detailed.length && detailed.length !== expenseCats.length ? `<div class="card 
       </ul>
       <div class="actions" style="margin-top:14px"><button class="btn" type="button" data-act="export" data-args="{}" data-everyone="1">Export all transactions (CSV)</button></div></div>
     <div class="card"><h2>In the sheet</h2>
-      <table style="margin-top:8px"><tbody>${S.TABLES.map(t => `<tr><td><code>${t}</code></td><td class="r num small muted">${Dd[t].length} row${Dd[t].length !== 1 ? 's' : ''}</td></tr>`).join('')}</tbody></table>
+      <table style="margin-top:8px"><tbody>${S.TABLES.map(t => `<tr><td><code>${t === 'transactions' ? 'transactions (one tab per month, e.g. 2026-12)' : t}</code></td><td class="r num small muted">${Dd[t].length} row${Dd[t].length !== 1 ? 's' : ''}</td></tr>`).join('')}</tbody></table>
       <p class="small muted" style="margin:12px 0 0">You can read and fix rows directly in the sheet. Keep row 1 (the column names) as it is, and keep each row's <code>id</code>. Amounts are in rupees. Changes made in the sheet appear here after <b>Refresh</b>.</p></div>
   </div>
   <div class="card needs-edit"><h2>Import from the old Money Ledger</h2>
@@ -1360,6 +1360,19 @@ ${detailed.length && detailed.length !== expenseCats.length ? `<div class="card 
       if (!S.auth.email) await S.fetchEmail();
       const res = await S.load();
       if (res.needsSetup) return renderSetup(res);
+      if (S.legacyTxns() && !S.readOnly) {
+        // one-time: move the old single "transactions" tab into one tab per month (the old tab is kept as a backup)
+        try {
+          bare('<div style="display:grid;place-items:center;padding:30px"><div class="spinner"></div><p class="small muted" id="migMsg">Moving transactions into monthly tabs…</p></div>');
+          const n = await S.migrateLegacy(m => { const el = $('#migMsg'); if (el) el.textContent = m; });
+          if (n) flash(`Moved ${n} transactions into one tab per month. The old tab was kept as "transactions (old …)"; you can delete it once you've checked.`, 'success');
+        } catch (e) {
+          if (e.auth) throw e;
+          console.error(e);
+          const msg = S.friendly(e); // also detects view-only access
+          if (!S.readOnly) flash('Could not move transactions into monthly tabs: ' + msg, 'error');
+        }
+      }
       leaveBare();
       render();
     } catch (e) {
