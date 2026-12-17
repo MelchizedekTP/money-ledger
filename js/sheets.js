@@ -13,14 +13,14 @@
       'include_in_total', 'is_archived', 'created_by', 'created_at'],
     categories: ['id', 'name', 'type', 'parent_id', 'color'],
     transactions: ['id', 'date', 'time', 'amount', 'type', 'account_id', 'to_account_id', 'category_id', 'description',
-      'payment_method', 'tags', 'created_by', 'created_at', 'updated_at'],
+      'payment_method', 'tags', 'created_by', 'created_at', 'updated_at', 'notes'],
     budgets: ['id', 'category_id', 'person_id', 'month', 'amount_limit', 'category_ids'],
     cash_counts: ['id', 'account_id', 'counted_on', 'total', 'book_balance', 'note', 'adjustment_txn_id', 'created_at'],
     cash_count_items: ['count_id', 'kind', 'denomination', 'quantity'],
   };
   const TABLES = Object.keys(SCHEMA);
-  // columns older sheets may lack; budgets.category_ids is added to the sheet on the next save
-  const OPTIONAL_COLS = { accounts: ['created_by'], budgets: ['category_ids'] };
+  // columns older sheets may lack; budgets.category_ids and transactions.notes are added to the sheet on the next save
+  const OPTIONAL_COLS = { accounts: ['created_by'], budgets: ['category_ids'], transactions: ['notes'] };
   const INT = new Set(['id', 'person_id', 'parent_id', 'account_id', 'to_account_id', 'category_id', 'adjustment_txn_id',
     'count_id', 'quantity']);
   const MONEY = new Set(['opening_balance', 'amount', 'amount_limit', 'total', 'book_balance', 'denomination']);
@@ -297,8 +297,8 @@
     const D = store.D, meta = store.meta;
     const sources = [];
     tables.forEach(t => {
-      if (t === 'transactions') meta.txn.forEach(i => sources.push({ t, sid: i.props.sheetId, title: i.props.title, header: i.header, month: i.month }));
-      else sources.push({ t, sid: meta.tabs[t].sheetId, title: meta.tabs[t].title, header: meta.headers[t], month: null });
+      if (t === 'transactions') meta.txn.forEach(i => sources.push({ t, sid: i.props.sheetId, title: i.props.title, header: i.header, month: i.month, props: i.props }));
+      else sources.push({ t, sid: meta.tabs[t].sheetId, title: meta.tabs[t].title, header: meta.headers[t], month: null, props: meta.tabs[t] });
     });
     const ranges = [];
     sources.forEach(s => {
@@ -373,14 +373,18 @@
     const result = build(ctx);
 
     const requests = [], addedCols = [], newInfos = [];
-    if (tables.includes('budgets') && !meta.headers.budgets.includes('category_ids')) {
-      const col = meta.headers.budgets.length, sid = meta.tabs.budgets.sheetId;
-      if ((meta.tabs.budgets.gridProperties || {}).columnCount <= col)
-        requests.push({ appendDimension: { sheetId: sid, dimension: 'COLUMNS', length: 1 } });
-      requests.push({ updateCells: { start: { sheetId: sid, rowIndex: 0, columnIndex: col },
-        rows: [{ values: [{ userEnteredValue: { stringValue: 'category_ids' }, userEnteredFormat: { textFormat: { bold: true } } }] }], fields: 'userEnteredValue,userEnteredFormat.textFormat' } });
-      meta.headers.budgets.push('category_ids'); addedCols.push('budgets');
-    }
+    // older sheets lack some newer columns (budgets.category_ids, transactions.notes): add them to the header now
+    sources.forEach(s => {
+      (OPTIONAL_COLS[s.t] || []).forEach(c => {
+        if (!SCHEMA[s.t].includes(c) || s.header.includes(c)) return;
+        const col = s.header.length;
+        if (s.props && s.props.gridProperties && s.props.gridProperties.columnCount <= col)
+          requests.push({ appendDimension: { sheetId: s.sid, dimension: 'COLUMNS', length: 1 } });
+        requests.push({ updateCells: { start: { sheetId: s.sid, rowIndex: 0, columnIndex: col },
+          rows: [{ values: [{ userEnteredValue: { stringValue: c }, userEnteredFormat: { textFormat: { bold: true } } }] }], fields: 'userEnteredValue,userEnteredFormat.textFormat' } });
+        s.header.push(c); addedCols.push(s.header);
+      });
+    });
     const headerBySid = new Map(sources.map(s => [s.sid, s.header]));
     // group the inserts by destination tab (creating month tabs that do not exist yet)
     const groups = new Map(), used = new Set(Object.values(meta.tabs).map(p => p.sheetId).concat(meta.txn.map(i => i.props.sheetId)));
@@ -420,7 +424,7 @@
     groups.forEach(g => requests.push(...appendRowsReqs(g.t, g.sid, g.header, g.objs)));
     try { if (requests.length) await api(':batchUpdate', { method: 'POST', body: { requests } }); }
     catch (e) {
-      if (addedCols.length) meta.headers.budgets.pop();
+      addedCols.forEach(h => h.pop());
       throw sameName(e) ? tabClash(e) : e;
     }
     newInfos.forEach(i => meta.txn.push(i));

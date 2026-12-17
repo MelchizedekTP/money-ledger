@@ -440,10 +440,16 @@
     const data = {
       type, date: parseDate(form.date), time: parseTime(form.time), amount: toPaise(form.amount),
       description: String(form.description || '').trim().slice(0, 200) || null,
+      notes: String(form.notes || '').replace(/\r\n?/g, '\n').trim().slice(0, 1000) || null,
       payment_method: String(form.payment_method || '').trim().slice(0, 40) || null,
-      tags: String(form.tags || '').split(',').map(s => s.trim()).filter(Boolean).join(', ') || null,
+      tags: null,
       account_id: Number(form.account_id) || 0, to_account_id: null, category_id: null,
     };
+    // tags: free tags + (for expenses/income) one refund:<label> tag that ties a refundable expense to its refund
+    const parts = splitTags(form.tags);
+    const refund = type === 'transfer' ? '' : (refundSlug(form.refund_tag) || parts.refund);
+    const closed = parts.closed.concat(tagList(form.refund_closed).map(refundSlug));
+    data.tags = joinTags(parts.free, refund, closed) || null;
     const acct = D.X.accounts.get(data.account_id);
     if (!acct) throw VE('Choose an account.');
     if (type === 'transfer') {
@@ -457,6 +463,54 @@
       data.category_id = cat.id;
     }
     return data;
+  }
+
+  // ------------------------------------------------------------------ tags & refunds
+  /* A refundable expense carries the tag refund:<label>. A later income with the SAME tag is the refund.
+     When the refunds cover the expenses (or the refund is closed by hand with refund-closed:<label>) it is closed. */
+  const REFUND_PREFIX = 'refund:', CLOSED_PREFIX = 'refund-closed:';
+  const tagList = s => String(s || '').split(',').map(x => x.trim()).filter(Boolean);
+  const refundSlug = s => String(s || '').trim().toLowerCase().replace(/[\s,:]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+  function splitTags(tags) {
+    const out = { free: [], refund: '', closed: [] };
+    tagList(tags).forEach(t => {
+      const l = t.toLowerCase();
+      if (l.startsWith(CLOSED_PREFIX)) out.closed.push(refundSlug(t.slice(CLOSED_PREFIX.length)));
+      else if (l.startsWith(REFUND_PREFIX)) { const x = refundSlug(t.slice(REFUND_PREFIX.length)); if (x && !out.refund) out.refund = x; }
+      else out.free.push(t);
+    });
+    out.free = out.free.join(', ');
+    return out;
+  }
+  function joinTags(free, refund, closed) {
+    const parts = tagList(free);
+    if (refund) {
+      parts.push(REFUND_PREFIX + refund);
+      if ((closed || []).includes(refund)) parts.push(CLOSED_PREFIX + refund);
+    }
+    return parts.join(', ');
+  }
+  function refundGroups(D, personId) {
+    const accts = personId ? accountsOf(D, personId) : null;
+    const groups = new Map();
+    D.transactions.forEach(t => {
+      if (t.type === 'transfer' || !t.tags || (accts && !accts.has(t.account_id))) return;
+      const sp = splitTags(t.tags);
+      if (!sp.refund) return;
+      let g = groups.get(sp.refund);
+      if (!g) { g = { label: sp.refund, expenses: [], refunds: [], expense_total: 0, refunded_total: 0, manual_closed: false, last_date: '' }; groups.set(sp.refund, g); }
+      if (t.type === 'expense') { g.expenses.push(t); g.expense_total += t.amount; if (sp.closed.includes(sp.refund)) g.manual_closed = true; }
+      else { g.refunds.push(t); g.refunded_total += t.amount; }
+      if (t.date > g.last_date) g.last_date = t.date;
+    });
+    const rank = { open: 0, partial: 0, orphan: 1, closed: 2 };
+    return [...groups.values()].map(g => {
+      g.outstanding = Math.max(g.expense_total - g.refunded_total, 0);
+      g.written_off = g.manual_closed && g.outstanding > 0;
+      g.status = !g.expenses.length ? 'orphan' : g.outstanding === 0 || g.manual_closed ? 'closed' : g.refunded_total > 0 ? 'partial' : 'open';
+      g.expenses.sort(txnOrderDesc); g.refunds.sort(txnOrderDesc);
+      return g;
+    }).sort((a, b) => rank[a.status] - rank[b.status] || (a.last_date < b.last_date ? 1 : a.last_date > b.last_date ? -1 : 0));
   }
 
   function enrichTxn(D, t) {
@@ -498,7 +552,7 @@
       if (f.category_id === 'none' && (t.category_id || t.type === 'transfer')) return false;
       if (catSet && !catSet.has(t.category_id)) return false;
       if (type && t.type !== type) return false;
-      if (q && !(lower(t.description).includes(q) || lower(t.tags).includes(q) || lower(t.payment_method).includes(q))) return false;
+      if (q && !(lower(t.description).includes(q) || lower(t.notes).includes(q) || lower(t.tags).includes(q) || lower(t.payment_method).includes(q))) return false;
       return true;
     };
   }
@@ -826,14 +880,14 @@
   }
 
   const EXPORT_FIELDS = ['date', 'time', 'type', 'amount', 'person', 'account', 'to_person', 'to_account',
-    'category', 'description', 'payment_method', 'tags'];
+    'category', 'description', 'payment_method', 'tags', 'notes'];
 
   function exportCsv(D, filters) {
     const lines = [EXPORT_FIELDS.join(',')];
     listTransactions(D, filters).reverse().forEach(t => {
       lines.push([t.date, t.time || '', t.type, paiseToInput(t.amount), t.person_name, t.account_name,
         t.to_person_name || '', t.to_account_name || '', t.category_full || '', t.description || '',
-        t.payment_method || '', t.tags || ''].map(csvCell).join(','));
+        t.payment_method || '', t.tags || '', t.notes || ''].map(csvCell).join(','));
     });
     return '﻿' + lines.join('\r\n') + '\r\n';
   }
@@ -857,6 +911,7 @@
     to_account: ['to_account', 'to account'],
     payment_method: ['payment_method', 'payment method', 'mode'],
     tags: ['tags', 'tag'],
+    notes: ['notes', 'note'],
   };
   function mapHeaders(headers) {
     const mapping = {}, norm = headers.map(h => lower(String(h || '').trim()));
@@ -916,7 +971,7 @@
         let rawTime;
         [rawDate, rawTime] = splitDatetime(rawDate);
         const form = { date: rawDate, time: cell(row, 'time') || rawTime, description: cell(row, 'description'),
-          payment_method: cell(row, 'payment_method'), tags: cell(row, 'tags') };
+          payment_method: cell(row, 'payment_method'), tags: cell(row, 'tags'), notes: cell(row, 'notes') };
         const acctName = cell(row, 'account');
         form.account_id = acctName ? resolve(cell(row, 'person'), acctName) : defaultAccountId;
         let type = lower(cell(row, 'type'));
@@ -969,6 +1024,7 @@
   }
 
   root.Ledger = {
+    splitTags, joinTags, refundSlug, refundGroups, REFUND_PREFIX,
     ValidationError, ACCOUNT_TYPES, ACCOUNT_TYPE_ORDER, TXN_TYPES, PAYMENT_METHODS, DENOMINATIONS, DEFAULT_CATEGORIES,
     MONTHS, pyRound, toPaise, formatInr, inr, inr0, paiseToInput, parseDate, parseTime, splitDatetime,
     todayIso, nowHHMM, nowStamp, currentMonth, addDays, daysBetween, monthBounds, validMonth, shiftMonth, monthLabel,

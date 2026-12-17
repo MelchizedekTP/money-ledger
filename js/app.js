@@ -74,6 +74,21 @@
   }
   const emptyState = (title, text, link, linkText) => `<div class="empty"><div class="big">${esc(title)}</div><div>${text}</div>${link ? `<p><a class="btn btn-primary" href="#${link}">${esc(linkText)}</a></p>` : ''}</div>`;
   const dateCell = t => `${nd(t.date)}${t.time ? `<div class="faint">${nt(t.time)}</div>` : ''}`;
+  /* meta line under a transaction title: payment method, #tags and a refund badge; plus the remarks */
+  function txnMeta(t, rIdx) {
+    const sp = L.splitTags(t.tags), bits = [];
+    if (t.payment_method) bits.push(esc(t.payment_method));
+    if (sp.free) bits.push('#' + esc(sp.free.replace(/, /g, ' #')));
+    let badge = '';
+    if (sp.refund && t.type !== 'transfer') {
+      const g = rIdx && rIdx.get(sp.refund);
+      const st = t.type === 'income' ? 'got' : g ? g.status : 'open';
+      const txt = t.type === 'income' ? 'Refund received' : st === 'closed' ? (g && g.written_off ? 'Refund closed' : 'Refunded') : st === 'partial' ? 'Refund part-received' : 'Refund pending';
+      badge = `<a class="rf-badge rf-${st}" href="#/refunds?status=all&tag=${encodeURIComponent(sp.refund)}" title="${esc(sp.refund)}">↩ ${txt}: ${esc(sp.refund)}</a>`;
+    }
+    return (bits.length ? `<div class="meta">${bits.join(' · ')}</div>` : '') + badge
+      + (t.notes ? `<div class="notes" title="${esc(t.notes)}">${esc(t.notes)}</div>` : '');
+  }
   const avatar = (p, size, extra) => `<span class="avatar" style="background:${esc(p.color)}${size ? `; width:${size}px; height:${size}px; font-size:${size < 26 ? '.7rem' : '.85rem'}` : ''}${extra ? '; ' + extra : ''}">${initial(p.name)}</span>`;
   const legend = '<div class="legend"><span><i style="background:var(--series-1)"></i>Income</span><span><i style="background:var(--series-2)"></i>Expense</span></div>';
   const rupees = p => Math.round(p || 0) / 100;
@@ -157,6 +172,13 @@
         <span class="small num"><b>${inr0(b.spent)}</b> <span class="faint">/ ${inr0(b.amount_limit)}</span></span></div>
         <div class="progress ${b.status}"><span style="width:${Math.min(b.pct, 100)}%"></span></div></div>`).join('')
         : `<p class="muted small" style="margin:0">No budgets set for ${esc(d.month_label)}. <a href="#/budgets?month=${month}">Set one</a></p>`}</div>
+    ${(() => {
+      const rf = L.refundGroups(D(), viewPersonId()).filter(g => g.status === 'open' || g.status === 'partial');
+      if (!rf.length) return '';
+      return `<div class="card"><div class="card-head"><h2>Refunds to collect</h2><a href="#/refunds">View all →</a></div>
+        <div class="stat" style="margin-bottom:10px"><div class="value">${inr0(rf.reduce((a, g) => a + g.outstanding, 0))}</div><div class="delta">across ${rf.length} open refund${rf.length !== 1 ? 's' : ''}</div></div>
+        <div class="acct-list">${rf.slice(0, 4).map(g => `<div class="row"><a class="nm" href="#/refunds?tag=${encodeURIComponent(g.label)}&status=all">↩ ${esc(g.label)}</a><span class="num" style="font-weight:600">${inr0(g.outstanding)}</span></div>`).join('')}</div></div>`;
+    })()}
     <div class="card"><div class="card-head"><h2>Top spending</h2><a href="#/reports">Reports →</a></div>
       ${d.top_categories.length ? `<div class="barlist">${d.top_categories.map(c => `<div class="item">
         <span class="nm"><span class="dot" style="background:${esc(c.color)}"></span>${esc(c.name)}</span>
@@ -195,6 +217,7 @@
     const p = f.period || (f.start || f.end ? 'custom' : '');
     const cats = L.listCategories(D());
     const groups = L.accountsByPerson(L.listAccounts(D(), { includeArchived: true, personId: f.person_id }));
+    const rIdx = new Map(L.refundGroups(D()).map(g => [g.label, g]));
     const here = '/transactions' + qs(Object.assign({}, args, page > 1 ? { page } : {}));
     return `
 <div class="page-head">
@@ -235,11 +258,10 @@
     ${summary.transfers ? `<span>Transfers <b>${inr(summary.transfers)}</b></span>` : ''}
   </div>
   ${rows.length ? `<div class="table-wrap"><table>
-    <thead><tr><th>Date</th><th>Description</th><th class="hide-sm">Category</th><th class="hide-sm">Account</th><th class="r">Amount</th><th></th></tr></thead>
+    <thead><tr><th>Date</th><th>Title</th><th class="hide-sm">Category</th><th class="hide-sm">Account</th><th class="r">Amount</th><th></th></tr></thead>
     <tbody>${rows.map(t => `<tr>
       <td class="small muted" style="white-space:nowrap">${dateCell(t)}</td>
-      <td><div class="desc">${esc(t.description || '—')}</div>
-        ${t.payment_method || t.tags ? `<div class="meta">${esc(t.payment_method || '')}${t.payment_method && t.tags ? ' · ' : ''}${t.tags ? '#' + esc(t.tags.replace(/, /g, ' #')) : ''}</div>` : ''}</td>
+      <td><div class="desc">${esc(t.description || '—')}</div>${txnMeta(t, rIdx)}</td>
       <td class="hide-sm">${txnLabel(t)}</td><td class="hide-sm">${txnAccount(t, vp)}</td>
       <td class="amount">${txnAmount(t)}</td>
       <td class="row-actions needs-edit"><a href="#/transactions/${t.id}?next=${encodeURIComponent(here)}">Edit</a>
@@ -260,10 +282,13 @@
     if (editing && !txn) return notFound();
     const next = params.get('next') || '';
     let form;
-    if (editing) form = Object.assign({}, txn, { amount: L.paiseToInput(txn.amount) });
-    else {
+    if (editing) {
+      const sp = L.splitTags(txn.tags);
+      form = Object.assign({}, txn, { amount: L.paiseToInput(txn.amount), tags: sp.free, refund_tag: sp.refund, refund_closed: sp.closed.join(',') });
+    } else {
       form = { type: L.TXN_TYPES.includes(params.get('type')) ? params.get('type') : 'expense', account_id: params.get('account_id') || '',
-        date: params.get('date') || L.todayIso(), time: L.nowHHMM() };
+        date: params.get('date') || L.todayIso(), time: L.nowHHMM(), amount: params.get('amount') || '',
+        description: params.get('description') || '', refund_tag: L.refundSlug(params.get('refund')) };
       if (!form.account_id) {
         let lastId = null; try { lastId = Number(localStorage.getItem('ml_lastAccount')); } catch (e) { /* ignore */ }
         const last = lastId ? L.getAccount(Dd, lastId) : null;
@@ -271,6 +296,7 @@
       }
       if (!form.account_id && vpId) { const own = L.listAccounts(Dd, { personId: vpId }); if (own.length) form.account_id = String(own[0].id); }
     }
+    const openRefunds = L.refundGroups(Dd).filter(g => g.status === 'open' || g.status === 'partial');
     const accounts = ordered(L.listAccounts(Dd, { includeArchived: editing }), vpId);
     if (!accounts.length) { flash('Add an account first.', 'error'); setTimeout(() => go('/accounts/new'), 0); return ''; }
     const groups = L.accountsByPerson(accounts);
@@ -284,6 +310,7 @@
       `<input type="radio" name="type" id="type_${t}" value="${t}" ${form.type === t ? 'checked' : ''}><label for="type_${t}">${l}</label>`).join('')}
   </div>
   <div class="form-grid">
+    <h3 class="form-section" id="detailsHeading">Expense details</h3>
     <div class="field"><label for="amount">Amount</label><div class="amount-input"><span>₹</span>
       <input type="text" inputmode="decimal" id="amount" name="amount" value="${esc(form.amount || '')}" placeholder="0.00" required autofocus></div></div>
     <div class="field"><label for="date">Date &amp; time</label>
@@ -299,13 +326,23 @@
       <select id="category_id" name="category_id"><option value="">Uncategorised</option>
         ${cats.map(c => `<option value="${c.id}" data-type="${c.type}" ${sel(form.category_id, c.id)}>${esc(c.full_name)}</option>`).join('')}</select>
       <div class="hint"><a href="#/categories" target="_blank">Manage categories</a></div></div>
-    <div class="field full"><label for="description">Description</label>
-      <input type="text" id="description" name="description" value="${esc(form.description || '')}" maxlength="200" list="descList" placeholder="e.g. Swiggy dinner, electricity bill">
+    <h3 class="form-section">Title &amp; remarks</h3>
+    <div class="field full"><label for="description">Title</label>
+      <input type="text" id="description" name="description" value="${esc(form.description || '')}" maxlength="200" list="descList" placeholder="Short name, e.g. Swiggy dinner, electricity bill">
       <datalist id="descList">${L.recentDescriptions(Dd, null).map(x => `<option value="${esc(x)}">`).join('')}</datalist></div>
+    <div class="field full"><label for="notes">Details / remarks <span class="faint">(optional)</span></label>
+      <textarea id="notes" name="notes" rows="3" maxlength="1000" placeholder="Anything worth remembering: who it was for, bill number, why…">${esc(form.notes || '')}</textarea></div>
+    <h3 class="form-section">Payment &amp; tags</h3>
     <div class="field"><label for="payment_method">Payment method</label>
       <input type="text" id="payment_method" name="payment_method" value="${esc(form.payment_method || '')}" list="pmList" maxlength="40" placeholder="Optional">
       <datalist id="pmList">${L.PAYMENT_METHODS.map(x => `<option value="${esc(x)}">`).join('')}</datalist></div>
     <div class="field"><label for="tags">Tags</label><input type="text" id="tags" name="tags" value="${esc(form.tags || '')}" placeholder="Optional, comma separated"></div>
+    <div class="field full" id="refundField"><label for="refund_tag" id="refundLabel">Refund tag</label>
+      <input type="text" id="refund_tag" name="refund_tag" value="${esc(form.refund_tag || '')}" maxlength="40" list="refundList" autocomplete="off">
+      <datalist id="refundList">${openRefunds.map(g => `<option value="${esc(g.label)}">${esc(g.label + ' · ' + inr(g.outstanding) + ' pending')}</option>`).join('')}</datalist>
+      <input type="hidden" name="refund_closed" value="${esc(form.refund_closed || '')}">
+      <div class="hint" id="refundHint"></div>
+      <div class="rf-chips" id="refundChips">${openRefunds.map(g => `<button type="button" class="chip rf-chip" data-refund="${esc(g.label)}" data-amt="${L.paiseToInput(g.outstanding)}">↩ ${esc(g.label)} · ${inr(g.outstanding)}</button>`).join('')}</div></div>
   </div>
   <div class="form-actions">
     <button class="btn btn-primary" type="submit">Save</button>
@@ -322,6 +359,14 @@ ${editing ? `<div style="margin-top:14px"><button class="btn btn-danger btn-sm" 
     const sync = () => {
       const r = form.querySelector('input[name=type]:checked'), t = r ? r.value : 'expense', isT = t === 'transfer';
       $('#toAccountField').style.display = isT ? '' : 'none';
+      $('#detailsHeading').textContent = (t === 'income' ? 'Income' : isT ? 'Transfer' : 'Expense') + ' details';
+      const rf = $('#refundField'), isInc = t === 'income';
+      rf.style.display = isT ? 'none' : '';
+      $('#refundLabel').textContent = isInc ? 'Refund for (tag)' : 'Refund tag (if you expect this money back)';
+      $('#refund_tag').placeholder = isInc ? 'Pick or type the tag of the expense this refunds' : 'e.g. delhi-trip. Leave blank if not refundable';
+      $('#refundHint').textContent = isInc ? 'Use the same tag as the refundable expense. When the refunds cover it, it closes automatically on the Refunds page.'
+        : 'Tag it now; later, record the refund as Income with the same tag to close it.';
+      $('#refundChips').style.display = isInc && $('#refundChips').children.length ? '' : 'none';
       $('#categoryField').style.display = isT ? 'none' : '';
       toSel.required = isT;
       $('#accountLabel').textContent = isT ? 'From account' : t === 'income' ? 'Into account' : 'Paid from account';
@@ -330,6 +375,12 @@ ${editing ? `<div style="margin-top:14px"><button class="btn btn-danger btn-sm" 
       if (so && so.dataset.type && so.dataset.type !== t) catSel.value = '';
     };
     form.addEventListener('change', e => { if (e.target.name === 'type') sync(); });
+    $('#refundChips').addEventListener('click', e => {
+      const b = e.target.closest('[data-refund]');
+      if (!b) return;
+      $('#refund_tag').value = b.dataset.refund;
+      if (!$('#amount').value) $('#amount').value = b.dataset.amt;
+    });
     $('#clearTime').addEventListener('click', e => { e.preventDefault(); $('#time').value = ''; });
     form.querySelectorAll('[data-day]').forEach(a => a.addEventListener('click', e => {
       e.preventDefault();
@@ -452,7 +503,7 @@ ${cash}
       ${[['all', 'All time'], ['this_month', 'This month'], ['last_90', 'Last 90 days'], ['this_year', 'This year']].map(([v, l]) => `<option value="${v}" ${sel(period, v)}>${l}</option>`).join('')}
     </select><button class="btn btn-sm" type="button" data-act="export" data-args="${esc(JSON.stringify({ account_id: String(id) }))}">Export</button></div></div>
   ${ledger.length ? `<div class="table-wrap"><table>
-    <thead><tr><th>Date</th><th>Description</th><th class="hide-sm">Category</th><th class="r">Amount</th><th class="r">Balance</th></tr></thead>
+    <thead><tr><th>Date</th><th>Title</th><th class="hide-sm">Category</th><th class="r">Amount</th><th class="r">Balance</th></tr></thead>
     <tbody>${ledger.slice(0, 300).map(r => `<tr class="clickable" data-href="/transactions/${r.id}?next=${encodeURIComponent(currentPath())}">
       <td class="small muted" style="white-space:nowrap">${dateCell(r)}</td>
       <td><div class="desc">${esc(r.description || '—')}</div>${r.type === 'transfer' ? `<div class="meta">${r.account_id === id
@@ -709,6 +760,49 @@ ${acct.notes ? `<div class="card" style="margin-top:16px"><h3>Notes</h3><p class
 </form>`;
   };
 
+  // ---------------------------------------------------------------- refunds
+  pages.refunds = ({ params }) => {
+    const Dd = D(), pid = viewPersonId(), vp = L.getPerson(Dd, pid);
+    const status = ['open', 'closed', 'all'].includes(params.get('status')) ? params.get('status') : 'open';
+    const tag = L.refundSlug(params.get('tag'));
+    const all = L.refundGroups(Dd, pid);
+    const isOpen = g => g.status === 'open' || g.status === 'partial' || g.status === 'orphan';
+    const pending = all.filter(g => g.status === 'open' || g.status === 'partial');
+    const shown = all.filter(g => tag ? g.label === tag : status === 'all' || (status === 'open' ? isOpen(g) : g.status === 'closed'));
+    const here = currentPath();
+    const tabs = [['open', 'Open'], ['closed', 'Closed'], ['all', 'All']].map(([v, l]) =>
+      `<a class="btn btn-sm ${!tag && status === v ? 'btn-primary' : ''}" href="#/refunds?status=${v}">${l}</a>`).join('');
+    const rows = (list, cls) => list.map(t => `<tr class="clickable" data-href="/transactions/${t.id}?next=${encodeURIComponent(here)}">
+      <td class="small muted" style="width:92px">${nd(t.date)}</td><td>${esc(t.description || '—')}</td><td class="amount ${cls}">${cls === 'pos' ? '+' : '−'}${inr(t.amount)}</td></tr>`).join('');
+    const stTag = g => g.status === 'closed' ? `<span class="rf-badge rf-closed">${g.written_off ? 'Closed (not fully received)' : 'Refunded'}</span>`
+      : g.status === 'partial' ? '<span class="rf-badge rf-partial">Partly received</span>'
+      : g.status === 'orphan' ? '<span class="rf-badge rf-open">No expense has this tag</span>' : '<span class="rf-badge rf-open">Waiting for refund</span>';
+    return `
+<div class="page-head">
+  <div><h1>${vp ? esc(vp.name) + "'s refunds" : 'Refunds'}</h1>
+    <div class="sub">Tag a refundable expense with a refund tag. When the money comes back, record it as <b>Income</b> with the same tag to close it.</div></div>
+  <div class="actions"><a class="btn btn-primary needs-edit" href="#/transactions/new">+ Add expense</a></div>
+</div>
+<div class="grid grid-3">
+  <div class="card stat"><div class="label">Still to get back</div><div class="value ${pending.length ? 'neg' : ''}">${inr0(pending.reduce((a, g) => a + g.outstanding, 0))}</div>
+    <div class="delta">${pending.length} open refund${pending.length !== 1 ? 's' : ''}</div></div>
+  <div class="card stat"><div class="label">Refunded so far</div><div class="value pos">${inr0(all.reduce((a, g) => a + g.refunded_total, 0))}</div></div>
+  <div class="card stat"><div class="label">Closed refunds</div><div class="value">${all.filter(g => g.status === 'closed').length}</div></div>
+</div>
+<div class="actions" style="margin:16px 0 8px">${tabs}${tag ? `<span class="chip">↩ ${esc(tag)}</span><a class="btn btn-ghost btn-sm" href="#/refunds?status=all">Show all</a>` : ''}</div>
+${shown.length ? shown.map(g => `<div class="card refund-card" style="margin-top:12px">
+  <div class="card-head"><h2>↩ ${esc(g.label)} ${stTag(g)}</h2>
+    <div class="actions needs-edit">
+      ${g.status === 'open' || g.status === 'partial' ? `<a class="btn btn-sm btn-primary" href="#/transactions/new${qs({ type: 'income', refund: g.label, amount: L.paiseToInput(g.outstanding), account_id: g.expenses[0].account_id, description: 'Refund: ' + (g.expenses[0].description || g.label), next: here })}">Record refund</a>
+        <button class="btn btn-sm" type="button" data-act="closeRefund" data-label="${esc(g.label)}" data-confirm="Close this refund${g.outstanding ? ' even though ' + inr(g.outstanding) + ' has not come back' : ''}?">Close anyway</button>` : ''}
+      ${g.manual_closed ? `<button class="btn btn-sm" type="button" data-act="reopenRefund" data-label="${esc(g.label)}">Reopen</button>` : ''}
+    </div></div>
+  <p class="small num" style="margin:0 0 8px">Spent <b class="neg">${inr(g.expense_total)}</b> · Refunded <b class="pos">${inr(g.refunded_total)}</b> · ${g.outstanding ? `<b>${inr(g.outstanding)} pending</b>` : g.refunded_total > g.expense_total ? `<b>${inr(g.refunded_total - g.expense_total)} extra received</b>` : '<b>Settled</b>'}</p>
+  <div class="table-wrap"><table><tbody>${rows(g.expenses, 'neg')}${rows(g.refunds, 'pos')}</tbody></table></div></div>`).join('')
+  : `<div class="card empty" style="margin-top:12px"><div class="big">${status === 'closed' ? 'No closed refunds yet' : 'No refunds to collect'}</div>
+      <div>When adding an expense you expect to get back, fill in <b>Refund tag</b>, e.g. <code>delhi-trip</code>.</div></div>`}`;
+  };
+
   // ---------------------------------------------------------------- budgets
   pages.budgets = ({ params }) => {
     const Dd = D(), month = L.validMonth(params.get('month')) ? params.get('month') : L.currentMonth();
@@ -931,6 +1025,7 @@ ${detailed.length && detailed.length !== expenseCats.length ? `<div class="card 
     [/^\/categories$/, 'categories', 'categories'],
     [/^\/categories\/(\d+)$/, 'categoryEdit', 'categories'],
     [/^\/budgets$/, 'budgets', 'budgets'],
+    [/^\/refunds$/, 'refunds', 'refunds'],
     [/^\/reports$/, 'reports', 'reports'],
     [/^\/import$/, 'importCsv', 'import'],
     [/^\/data$/, 'data', 'data'],
@@ -941,6 +1036,7 @@ ${detailed.length && detailed.length !== expenseCats.length ? `<div class="card 
   const NAV = [
     ['dashboard', '/', 'Dashboard', '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>'],
     ['transactions', '/transactions', 'Transactions', '<path d="M4 6h16M4 12h16M4 18h10"/>'],
+    ['refunds', '/refunds', 'Refunds', '<path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>'],
     ['accounts', '/accounts', 'Accounts', '<path d="M3 10l9-6 9 6"/><path d="M5 10v8M9.5 10v8M14.5 10v8M19 10v8"/><path d="M3 21h18"/>'],
     ['budgets', '/budgets', 'Budgets', '<circle cx="12" cy="12" r="9"/><path d="M12 3v9l6.5 6.2"/>'],
     ['reports', '/reports', 'Reports', '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>'],
@@ -1197,6 +1293,24 @@ ${detailed.length && detailed.length !== expenseCats.length ? `<div class="card 
         });
         ctx.remove('categories', { id });
       }), 'Category deleted. Its transactions are now uncategorised.');
+      if (r.ok) render();
+    },
+    async closeRefund(btn) {
+      const label = btn.dataset.label, g = L.refundGroups(D(), null).find(x => x.label === label);
+      if (!g || !g.expenses.length) return;
+      const r = await run(() => S.commit(T('transactions'), ctx => {
+        const cur = ctx.D.X.transactions.get(g.expenses[0].id), sp = L.splitTags(cur.tags);
+        ctx.update('transactions', cur.id, { tags: L.joinTags(sp.free, sp.refund, [label]), updated_at: L.nowStamp() });
+      }), 'Refund closed.');
+      if (r.ok) render();
+    },
+    async reopenRefund(btn) {
+      const label = btn.dataset.label, g = L.refundGroups(D(), null).find(x => x.label === label);
+      if (!g) return;
+      const r = await run(() => S.commit(T('transactions'), ctx => g.expenses.forEach(e => {
+        const cur = ctx.D.X.transactions.get(e.id), sp = L.splitTags(cur.tags);
+        if (sp.closed.includes(label)) ctx.update('transactions', cur.id, { tags: L.joinTags(sp.free, sp.refund, []), updated_at: L.nowStamp() });
+      })), 'Refund reopened.');
       if (r.ok) render();
     },
     async deleteBudget(btn) {

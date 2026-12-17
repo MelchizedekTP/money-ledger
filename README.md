@@ -65,7 +65,7 @@ One tab per table, except transactions, which get **one tab per month** (named l
 | `people` | id, name, relation, colour |
 | `accounts` | id, person_id, name, type, opening_balance, institution, last4, colour, notes, include_in_total, is_archived, … |
 | `categories` | id, name, type (expense/income), parent_id, colour |
-| `2026-12`, `2026-11`, … | the transactions of that month: id, date, time, amount, type, account_id, to_account_id, category_id, description, payment_method, tags, created_by (Google email), … |
+| `2026-12`, `2026-11`, … | the transactions of that month: id, date, time, amount, type, account_id, to_account_id, category_id, description, payment_method, tags, created_by (Google email), …, notes (the “Details / remarks” text) |
 | `budgets` | id, category_id, person_id (blank = shared), month, amount_limit |
 | `cash_counts`, `cash_count_items` | each count, and the notes and coins in it |
 
@@ -74,6 +74,11 @@ One tab per table, except transactions, which get **one tab per month** (named l
 - Each save is a single all-or-nothing update. Before saving, the site checks the sheet for rows other people added or deleted, so two people can use it at the same time without overwriting each other. It also picks up their changes when you come back to the tab, or when you click **Refresh**.
 
 - **Upgrading from the single `transactions` tab:** the first time the new version opens your sheet, it moves every transaction into its month tab in one all-or-nothing step and renames the old tab to `transactions (old <date>)` as a backup. Delete it once you've checked. Editing a transaction's date into another month moves its row to that month's tab. Don't rename month tabs.
+
+## Refunds
+Expecting money back (an office expense, an advance, a wrong payment)? On the expense, fill in **Refund tag**, e.g. `delhi-trip`. When the money arrives, add it as **Income** with the same tag (pick it from the suggestions). The **Refunds** page lists every tag with what was spent, what came back and what is still pending. A refund closes by itself once the refunds cover the expenses; use **Close anyway** for a partial refund you've given up on (**Reopen** undoes it). Under the hood this is just the tag `refund:<label>` in the `tags` column, so it also works if you type that tag by hand or in a CSV.
+
+Each transaction has a short **Title** (the old `description`) and an optional **Details / remarks** text. The `notes` column is added to your month tabs automatically on the next save.
 
 ## Notes
 - In **Testing** mode Google asks people to sign in again about every 7 days. Publishing the consent screen avoids that.

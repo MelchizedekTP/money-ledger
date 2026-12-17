@@ -499,3 +499,17 @@ body.ro .needs-edit { display: none !important; }
 
 .cat-checks { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:6px 12px; max-height:240px; overflow:auto; padding:8px 10px; border:1px solid var(--border, #d9dde3); border-radius:8px; }
 .cat-checks .check { display:flex; align-items:center; gap:6px; font-weight:400; cursor:pointer; }
+
+.form-section { grid-column: 1 / -1; margin: 6px 0 -4px; padding-top: 14px; border-top: 1px solid var(--border, #e3e6ea); font-size: .76rem; font-weight: 650; letter-spacing: .07em; text-transform: uppercase; color: var(--text-3); }
+.form-grid > .form-section:first-child { border-top: 0; padding-top: 0; margin-top: 0; }
+td .notes { font-size: .8rem; color: var(--text-2); max-width: 44ch; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rf-badge { display: inline-block; margin-top: 3px; padding: 1px 8px; border-radius: 99px; font-size: .74rem; font-weight: 600; text-decoration: none; background: var(--surface-2, #f1f3f5); color: var(--text-2); }
+.rf-badge.rf-open { background: #fff3d6; color: #8a5a00; }
+.rf-badge.rf-partial { background: #e3eefc; color: #1d4f91; }
+.rf-badge.rf-closed, .rf-badge.rf-got { background: #dff3e6; color: #17653a; }
+:root[data-theme="dark"] .rf-badge.rf-open { background: #4a3a10; color: #f3c969; }
+:root[data-theme="dark"] .rf-badge.rf-partial { background: #1c3552; color: #9cc3f2; }
+:root[data-theme="dark"] .rf-badge.rf-closed, :root[data-theme="dark"] .rf-badge.rf-got { background: #173a26; color: #8fd5a8; }
+.rf-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.rf-chip { cursor: pointer; border: 1px solid var(--border, #d9dde3); background: transparent; font: inherit; }
+.refund-card h2 { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
